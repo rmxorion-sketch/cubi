@@ -5,9 +5,9 @@
 //   1. El receptor corre en su propia tarea (nucleo 0). Aunque el programa
 //      del alumno se trabe (while infinito, delay largo), se puede cargar
 //      otro programa.
-//   2. Modo rescate: enciende la placa y, en los primeros 2 segundos
-//      (mientras el LED azul parpadea rapido), presiona BOOT. El programa
-//      del alumno no corre y la placa solo espera un programa nuevo.
+//   2. Modo rescate: enciende la placa y, en los primeros 2 segundos,
+//      presiona BOOT. El LED azul se queda fijo, el programa del alumno
+//      no corre y la placa solo espera un programa nuevo.
 //      OJO: presionar BOOT *antes* de encender mete al ESP32 a su modo USB
 //      de fabrica; por eso es despues de encender.
 //   3. Comandos reservados con '#': "#VER", "#OTA <tamano> <md5>".
@@ -165,19 +165,20 @@ void turingBegin(const char *btName, const char *version) {
   tg::bt.begin(btName);
   xTaskCreatePinnedToCore(tg::task, "turing_ota", 8192, nullptr, 2, nullptr, 0);
 
-  // Ventana de rescate: LED parpadea rapido; si presionan BOOT, rescate.
+  // Ventana de rescate (2 s despues de encender): si presionan BOOT, rescate.
+  // No se toca el GPIO 2 durante la ventana: es el conector C2 de TURIN-G y
+  // podria tener un rele o LED del alumno.
   pinMode(TG_BOOT_PIN, INPUT_PULLUP);
-  pinMode(TG_LED_PIN, OUTPUT);
   uint32_t t0 = millis();
   while (millis() - t0 < TG_RESCUE_WINDOW_MS) {
-    digitalWrite(TG_LED_PIN, (millis() / 100) % 2);
     if (digitalRead(TG_BOOT_PIN) == LOW) { tg::rescue = true; break; }
     delay(10);
   }
-  digitalWrite(TG_LED_PIN, LOW);
 
   if (tg::rescue) {
-    // Modo rescate: LED encendido fijo y solo espera un programa nuevo.
+    // Modo rescate: el programa del alumno no corre; LED azul fijo y solo
+    // espera un programa nuevo.
+    pinMode(TG_LED_PIN, OUTPUT);
     digitalWrite(TG_LED_PIN, HIGH);
     for (;;) delay(1000);
   }
