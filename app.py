@@ -1,5 +1,5 @@
 from flask import Flask, request, jsonify, send_file
-import subprocess, os, tempfile, hashlib, json, io
+import subprocess, os, tempfile, hashlib, json, io, re
 
 app = Flask(__name__)
 
@@ -95,6 +95,26 @@ inline void _ota_loop() {
 }
 """
 
+# ─── Receptor Bluetooth (carga de programas desde la app) ────────────────────
+TURING_OTA_H_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "turing_ota.h")
+_SETUP_RE = re.compile(r'void\s+setup\s*\(\s*(void)?\s*\)\s*\{')
+
+def inject_bt(cpp_code: str, version: str) -> str:
+    """Agrega el receptor Bluetooth v2 (turing_ota.h) para que el programa
+    se pueda reemplazar despues por Bluetooth desde la app."""
+    if "turingBegin(" in cpp_code:
+        return cpp_code
+    # Si el programa usa su propio BluetoothSerial, se redirige a TuringBT
+    cpp_code = re.sub(r'\bBluetoothSerial\s+(\w+)\s*;',
+                      r'TuringBTStream& \1 = TuringBT;', cpp_code)
+    m = _SETUP_RE.search(cpp_code)
+    if not m:
+        raise ValueError("El codigo no tiene void setup()")
+    cpp_code = (cpp_code[:m.end()]
+                + f'\n  turingBegin("TURIN-G", "{version}");\n'
+                + cpp_code[m.end():])
+    return '#include <Arduino.h>\n#include "turing_ota.h"\n' + cpp_code
+
 def get_pio():
     import shutil
     return shutil.which("pio") or shutil.which("platformio")
@@ -103,7 +123,7 @@ def get_pio():
 
 @app.route("/", methods=["GET"])
 def index():
-    return jsonify({"status": "TURIN-G Compile Server", "version": "2.4"})
+    return jsonify({"status": "TURIN-G Compile Server", "version": "2.5"})
 
 @app.route("/cache/clear", methods=["POST"])
 def clear_cache():
@@ -124,6 +144,13 @@ def compile_code():
         return jsonify({"ok": False, "error": "No code provided"}), 400
 
     cpp_code = data["code"]
+    ota_bt = data.get("ota") == "bt"   # la app movil pide el receptor Bluetooth
+    if ota_bt:
+        try:
+            version = hashlib.md5(cpp_code.encode()).hexdigest()[:6]
+            cpp_code = inject_bt(cpp_code, version)
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
     # OTA removido para reducir uso de RAM en compilación (Railway)
     # cpp_code = inject_ota(cpp_code)
 
@@ -152,7 +179,9 @@ def compile_code():
     with open(os.path.join(src, "main.cpp"), "w") as f:
         f.write(cpp_code)
 
-    # turin_ota.h removido (OTA quitado para reducir RAM en compilación)
+    if ota_bt:
+        import shutil
+        shutil.copy(TURING_OTA_H_PATH, os.path.join(src, "turing_ota.h"))
 
     lib_deps = "\n    ".join(get_libs(cpp_code))
     with open(os.path.join(proj, "platformio.ini"), "w") as f:
