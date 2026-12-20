@@ -10,7 +10,10 @@
 //      no corre y la placa solo espera un programa nuevo.
 //      OJO: presionar BOOT *antes* de encender mete al ESP32 a su modo USB
 //      de fabrica; por eso es despues de encender.
-//   3. Comandos reservados con '#': "#VER", "#OTA <tamano> <md5>".
+//   3. Nombre Bluetooth unico: "TURIN-G-XXXX" (ultimos 4 de la serie).
+//   4. Comandos reservados con '#': "#VER", "#ID", "#OTA <tamano> <md5>".
+//      "#ID" responde el numero de serie: "ID TG-XXXXXXXXXXXX" (direccion
+//      Bluetooth de fabrica del ESP32, unica por chip).
 //      Todo lo demas (p. ej. '1'..'6' del control) llega al programa del
 //      alumno por TuringBT.available() / TuringBT.read().
 //
@@ -26,6 +29,7 @@
 #include <Arduino.h>
 #include <BluetoothSerial.h>
 #include <Update.h>
+#include <esp_mac.h>
 
 #ifndef TG_CHUNK
 #define TG_CHUNK 512            // igual que en ota_bt_v2.py
@@ -49,6 +53,16 @@ namespace tg {
 
   void reply(const String &s) { bt.print(s); bt.print('\n'); }
 
+  // Numero de serie: direccion Bluetooth de fabrica, p. ej. "TG-20500DD34BBA"
+  String serie() {
+    uint8_t mac[6];
+    esp_read_mac(mac, ESP_MAC_BT);
+    char txt[16];
+    snprintf(txt, sizeof(txt), "TG-%02X%02X%02X%02X%02X%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return String(txt);
+  }
+
   void abortOta(const char *why) {
     Update.abort();
     otaActive = false;
@@ -58,6 +72,10 @@ namespace tg {
 
   void handleCommand(String cmd) {
     cmd.trim();
+    if (cmd == "ID") {
+      reply("ID " + serie());
+      return;
+    }
     if (cmd == "VER") {
       reply(String("VER TURIN-G OTA-BT2 ") + version + (rescue ? " RESCATE" : ""));
       return;
@@ -155,14 +173,20 @@ class TuringBTStream : public Stream {
   bool hasClient() { return tg::bt.hasClient(); }
   bool connected() { return tg::bt.hasClient(); }
   bool updating()  { return tg::otaActive; }
+  String serie()   { return tg::serie(); }
 };
 TuringBTStream TuringBT;
 
 // Llamar al inicio de setup(). Si se entra a modo rescate, no regresa.
 void turingBegin(const char *btName, const char *version) {
   tg::version = version;
+  Serial.begin(115200);
+  Serial.println("TURIN-G numero de serie: " + tg::serie());
   tg::userQ = xQueueCreate(TG_USER_QUEUE, 1);
-  tg::bt.begin(btName);
+  // Nombre Bluetooth unico: "TURIN-G" + ultimos 4 de la serie, p. ej. "TURIN-G-660E"
+  String nombre = String(btName);
+  if (nombre == "TURIN-G") nombre += "-" + tg::serie().substring(11);
+  tg::bt.begin(nombre);
   xTaskCreatePinnedToCore(tg::task, "turing_ota", 8192, nullptr, 2, nullptr, 0);
 
   // Ventana de rescate (2 s despues de encender): si presionan BOOT, rescate.

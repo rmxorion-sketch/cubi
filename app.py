@@ -1,5 +1,5 @@
 from flask import Flask, request, jsonify, send_file
-import subprocess, os, tempfile, hashlib, json, io, re, datetime, urllib.request, urllib.error
+import subprocess, os, tempfile, hashlib, json, io, re, datetime, urllib.request, urllib.error, sqlite3, html
 
 app = Flask(__name__)
 
@@ -119,12 +119,66 @@ def get_pio():
     import shutil
     return shutil.which("pio") or shutil.which("platformio")
 
+# ─── Kits y créditos (base de datos SQLite) ─────────────────────────────────
+# En Railway: crear un Volume montado en /data para que la base no se borre.
+#   DB_PATH          ruta de la base (por defecto /data/turin.db, o ./turin.db si no hay /data)
+#   ADMIN_PASSWORD   contraseña de la página /admin (usuario: cualquiera)
+DB_PATH = os.environ.get("DB_PATH") or ("/data/turin.db" if os.path.isdir("/data") else "turin.db")
+
+def _db():
+    con = sqlite3.connect(DB_PATH, timeout=10)
+    con.row_factory = sqlite3.Row
+    return con
+
+def _init_db():
+    with _db() as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS kits (
+            serie TEXT PRIMARY KEY, creditos INTEGER NOT NULL DEFAULT 0,
+            nota TEXT DEFAULT '', creado TEXT)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS movimientos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, serie TEXT, cambio INTEGER,
+            motivo TEXT, fecha TEXT)""")
+_init_db()
+
+def _ahora():
+    return datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+def normalizar_serie(txt: str):
+    """Acepta 'TG-20500DD34BBA', '20:50:0D:D3:4B:BA', '20500dd34bba'... -> 'TG-20500DD34BBA'"""
+    t = re.sub(r"[^0-9A-Fa-f]", "", (txt or "").upper().replace("TG", "", 1))
+    return "TG-" + t if len(t) == 12 else None
+
+def _kit(serie):
+    with _db() as con:
+        return con.execute("SELECT * FROM kits WHERE serie=?", (serie,)).fetchone()
+
+def _mover_creditos(serie, cambio, motivo):
+    with _db() as con:
+        con.execute("UPDATE kits SET creditos = creditos + ? WHERE serie=?", (cambio, serie))
+        con.execute("INSERT INTO movimientos (serie, cambio, motivo, fecha) VALUES (?,?,?,?)",
+                    (serie, cambio, motivo, _ahora()))
+
+def _app_autorizada():
+    k = os.environ.get("APP_KEY")
+    return (not k) or request.headers.get("X-App-Key") == k
+
+@app.route("/kit/<serie>", methods=["GET"])
+def kit_info(serie):
+    if not _app_autorizada():
+        return jsonify({"ok": False, "error": "App no autorizada"}), 401
+    s = normalizar_serie(serie)
+    if not s:
+        return jsonify({"ok": False, "error": "Numero de serie invalido"}), 400
+    k = _kit(s)
+    return jsonify({"ok": True, "serie": s, "registrado": k is not None,
+                    "creditos": k["creditos"] if k else 0})
+
 # ─── Generación de proyectos con IA (app móvil) ──────────────────────────────
 # Variables de entorno en Railway (NUNCA poner la clave en el código, el repo es público):
 #   ANTHROPIC_API_KEY   clave de Anthropic (obligatoria para /generate)
 #   APP_KEY             clave compartida con la app; si existe, se exige en el header X-App-Key
 #   AI_MODEL            modelo (por defecto el mismo del programa de PC)
-#   DAILY_LIMIT         consultas por celular por día (por defecto 10)
+#   DAILY_LIMIT         consultas por kit por día, protección extra (por defecto 30)
 #   GLOBAL_DAILY_LIMIT  consultas totales por día (por defecto 100), para acotar el gasto
 
 COMPONENTES = """
@@ -207,28 +261,33 @@ def _extraer_json(texto: str) -> dict:
 
 @app.route("/generate", methods=["POST"])
 def generate():
-    app_key = os.environ.get("APP_KEY")
-    if app_key and request.headers.get("X-App-Key") != app_key:
+    if not _app_autorizada():
         return jsonify({"ok": False, "error": "App no autorizada"}), 401
     if not os.environ.get("ANTHROPIC_API_KEY"):
         return jsonify({"ok": False, "error": "El servidor no tiene configurada la IA"}), 503
 
     data = request.get_json() or {}
     idea = (data.get("idea") or "").strip()
-    celular = (data.get("device") or "").strip()[:64]
+    serie = normalizar_serie(data.get("serie", ""))
     if len(idea) < 5:
         return jsonify({"ok": False, "error": "Describe tu idea con un poco mas de detalle"}), 400
-    if not celular:
-        return jsonify({"ok": False, "error": "Falta el identificador del celular"}), 400
+    if not serie:
+        return jsonify({"ok": False, "error": "Conecta tu TURIN-G para crear proyectos"}), 400
+    kit = _kit(serie)
+    if kit is None:
+        return jsonify({"ok": False, "error": "Este TURIN-G no esta registrado. Solo los TURIN-G originales pueden usar la IA."}), 403
+    if kit["creditos"] <= 0:
+        return jsonify({"ok": False, "error": "Tu TURIN-G ya no tiene creditos. Pide una recarga.", "creditos": 0}), 402
+    celular = serie
     idea = idea[:1500]
 
     hoy = _hoy()
-    limite = int(os.environ.get("DAILY_LIMIT", "10"))
+    limite = int(os.environ.get("DAILY_LIMIT", "30"))
     limite_global = int(os.environ.get("GLOBAL_DAILY_LIMIT", "100"))
     usados = _uso_diario.get((hoy, celular), 0)
     usados_global = _uso_diario.get((hoy, "*"), 0)
     if usados >= limite:
-        return jsonify({"ok": False, "error": f"Llegaste al limite de {limite} proyectos por hoy. Manana tienes mas."}), 429
+        return jsonify({"ok": False, "error": f"Este TURIN-G llego al limite de {limite} proyectos por hoy. Manana puedes seguir."}), 429
     if usados_global >= limite_global:
         return jsonify({"ok": False, "error": "La IA esta muy ocupada hoy. Intenta manana."}), 429
 
@@ -244,20 +303,83 @@ def generate():
         proyecto["codigo_arduino"] = "#include <Arduino.h>\n" + codigo
     proyecto.pop("svg_plano", None)
 
-    # Solo cuenta las consultas que si regresaron un proyecto
+    # Solo cobra las consultas que si regresaron un proyecto
+    _mover_creditos(serie, -1, "proyecto: " + str(proyecto.get("titulo", ""))[:80])
     _uso_diario[(hoy, celular)] = usados + 1
     _uso_diario[(hoy, "*")] = usados_global + 1
     for k in [k for k in _uso_diario if k[0] != hoy]:
         del _uso_diario[k]
 
-    return jsonify({"ok": True, "proyecto": proyecto, "restantes": limite - usados - 1})
+    return jsonify({"ok": True, "proyecto": proyecto, "creditos": _kit(serie)["creditos"]})
 
+
+# ─── Página de administración ───────────────────────────────────────────────
+_ADMIN_HTML = """<!doctype html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>TURIN-G admin</title>
+<style>body{font-family:system-ui,sans-serif;background:#0d0221;color:#eee;max-width:900px;margin:auto;padding:16px}
+h1,h2{color:#00e5ff}input,button{font-size:16px;padding:8px;margin:4px 0;border-radius:6px;border:1px solid #00e5ff;background:#1a0b33;color:#eee}
+button{cursor:pointer;color:#00e5ff}table{width:100%;border-collapse:collapse;margin-top:8px}td,th{border-bottom:1px solid #333;padding:6px;text-align:left}
+.ok{color:#00e5ff}.err{color:#ff5252}form{background:#1a0b33;padding:12px;border-radius:10px;margin:10px 0}</style></head><body>
+<h1>TURIN-G · Kits y créditos</h1>
+<p class="{cls}">{msg}</p>
+<form method="post"><h2>Registrar kit o sumar créditos</h2>
+<input name="serie" placeholder="Número de serie (TG-...)" required style="width:260px">
+<input name="creditos" type="number" placeholder="Créditos (+ o -)" required style="width:160px">
+<input name="nota" placeholder="Nota (cliente, escuela...)" style="width:260px">
+<br><button type="submit">Guardar</button>
+<small>Si el kit no existe, se registra con esos créditos. Si existe, se suman (usa negativo para restar).</small></form>
+<h2>Kits ({n})</h2><table><tr><th>Serie</th><th>Créditos</th><th>Nota</th><th>Registrado</th></tr>{filas}</table>
+<h2>Últimos movimientos</h2><table><tr><th>Fecha (UTC)</th><th>Serie</th><th>Cambio</th><th>Motivo</th></tr>{movs}</table>
+</body></html>"""
+
+def _admin_ok():
+    pw = os.environ.get("ADMIN_PASSWORD")
+    a = request.authorization
+    return bool(pw) and a is not None and a.password == pw
+
+@app.route("/admin", methods=["GET", "POST"])
+def admin():
+    if not os.environ.get("ADMIN_PASSWORD"):
+        return "Falta configurar ADMIN_PASSWORD en Railway", 503
+    if not _admin_ok():
+        return ("Contraseña requerida", 401, {"WWW-Authenticate": 'Basic realm="TURIN-G admin"'})
+    msg, cls = "", "ok"
+    if request.method == "POST":
+        serie = normalizar_serie(request.form.get("serie", ""))
+        try:
+            cred = int(request.form.get("creditos", "0"))
+        except ValueError:
+            cred = None
+        nota = (request.form.get("nota") or "").strip()[:200]
+        if not serie or cred is None:
+            msg, cls = "Número de serie o créditos inválidos", "err"
+        elif _kit(serie) is None:
+            with _db() as con:
+                con.execute("INSERT INTO kits (serie, creditos, nota, creado) VALUES (?,?,?,?)",
+                            (serie, 0, nota, _ahora()))
+            _mover_creditos(serie, cred, "alta del kit" + (f" ({nota})" if nota else ""))
+            msg = f"Kit {serie} registrado con {cred} créditos"
+        else:
+            if nota:
+                with _db() as con:
+                    con.execute("UPDATE kits SET nota=? WHERE serie=?", (nota, serie))
+            _mover_creditos(serie, cred, "recarga" + (f" ({nota})" if nota else ""))
+            msg = f"Kit {serie}: {cred:+d} créditos (ahora {_kit(serie)['creditos']})"
+    with _db() as con:
+        kits = con.execute("SELECT * FROM kits ORDER BY creado DESC").fetchall()
+        movs = con.execute("SELECT * FROM movimientos ORDER BY id DESC LIMIT 30").fetchall()
+    e = html.escape
+    filas = "".join(f"<tr><td>{e(k['serie'])}</td><td>{k['creditos']}</td><td>{e(k['nota'] or '')}</td><td>{e(k['creado'] or '')}</td></tr>" for k in kits)
+    lm = "".join(f"<tr><td>{e(m['fecha'])}</td><td>{e(m['serie'])}</td><td>{m['cambio']:+d}</td><td>{e(m['motivo'] or '')}</td></tr>" for m in movs)
+    pagina = (_ADMIN_HTML.replace("{msg}", e(msg)).replace("{cls}", cls)
+              .replace("{n}", str(len(kits))).replace("{filas}", filas).replace("{movs}", lm))
+    return pagina
 
 # ─── Rutas ────────────────────────────────────────────────────────────────────
 
 @app.route("/", methods=["GET"])
 def index():
-    return jsonify({"status": "TURIN-G Compile Server", "version": "2.6"})
+    return jsonify({"status": "TURIN-G Compile Server", "version": "2.7"})
 
 @app.route("/cache/clear", methods=["POST"])
 def clear_cache():
