@@ -138,6 +138,13 @@ def _init_db():
         con.execute("""CREATE TABLE IF NOT EXISTS movimientos (
             id INTEGER PRIMARY KEY AUTOINCREMENT, serie TEXT, cambio INTEGER,
             motivo TEXT, fecha TEXT)""")
+        # Proyectos guardados por kit y sus versiones (cada mejora = nueva version)
+        con.execute("""CREATE TABLE IF NOT EXISTS proyectos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, serie TEXT, titulo TEXT,
+            mejoras_gratis INTEGER NOT NULL DEFAULT 1, creado TEXT, actualizado TEXT)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS versiones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, proyecto_id INTEGER, numero INTEGER,
+            pedido TEXT, datos TEXT, voto INTEGER, fecha TEXT)""")
 _init_db()
 
 def _ahora():
@@ -227,17 +234,20 @@ Responde SOLO JSON valido sin markdown:
 "pasos":["Paso simple"],"app_movil":false,
 "codigo_arduino":"#include <Arduino.h>\\n..."}"""
 
-_uso_diario = {}   # {(fecha, celular): n, (fecha, "*"): n}  — se reinicia al redesplegar
+_uso_diario = {}   # {(fecha, kit): n, (fecha, "*"): n}  — protección extra, se reinicia al redesplegar
 
 def _hoy():
     return datetime.datetime.utcnow().strftime("%Y-%m-%d")
 
-def _llamar_claude(idea: str) -> str:
+def _llamar_claude(mensajes) -> str:
+    """mensajes: texto (una sola pregunta) o lista de mensajes de conversación."""
+    if isinstance(mensajes, str):
+        mensajes = [{"role": "user", "content": mensajes}]
     payload = json.dumps({
         "model": os.environ.get("AI_MODEL", "claude-opus-4-5"),
         "max_tokens": 6000,
         "system": SYSTEM_PROMPT_APP,
-        "messages": [{"role": "user", "content": idea}],
+        "messages": mensajes,
     }).encode()
     req = urllib.request.Request(
         "https://api.anthropic.com/v1/messages", data=payload, method="POST",
@@ -259,58 +269,197 @@ def _extraer_json(texto: str) -> dict:
             raise ValueError("La IA no regreso un proyecto valido")
         return json.loads(m.group(0))
 
-@app.route("/generate", methods=["POST"])
-def generate():
+def _limpiar_proyecto(proyecto: dict) -> dict:
+    codigo = proyecto.get("codigo_arduino", "")
+    if codigo and not codigo.lstrip().startswith("#include <Arduino.h>"):
+        proyecto["codigo_arduino"] = "#include <Arduino.h>\n" + codigo
+    proyecto.pop("svg_plano", None)
+    return proyecto
+
+def _revisar_permiso(serie, gratis=False):
+    """Revisa registro, créditos y límites. Regresa (None) si puede, o (respuesta, codigo)."""
     if not _app_autorizada():
         return jsonify({"ok": False, "error": "App no autorizada"}), 401
     if not os.environ.get("ANTHROPIC_API_KEY"):
         return jsonify({"ok": False, "error": "El servidor no tiene configurada la IA"}), 503
-
-    data = request.get_json() or {}
-    idea = (data.get("idea") or "").strip()
-    serie = normalizar_serie(data.get("serie", ""))
-    if len(idea) < 5:
-        return jsonify({"ok": False, "error": "Describe tu idea con un poco mas de detalle"}), 400
     if not serie:
         return jsonify({"ok": False, "error": "Conecta tu TURIN-G para crear proyectos"}), 400
     kit = _kit(serie)
     if kit is None:
         return jsonify({"ok": False, "error": "Este TURIN-G no esta registrado. Solo los TURIN-G originales pueden usar la IA."}), 403
-    if kit["creditos"] <= 0:
+    if not gratis and kit["creditos"] <= 0:
         return jsonify({"ok": False, "error": "Tu TURIN-G ya no tiene creditos. Pide una recarga.", "creditos": 0}), 402
-    celular = serie
-    idea = idea[:1500]
-
     hoy = _hoy()
     limite = int(os.environ.get("DAILY_LIMIT", "30"))
     limite_global = int(os.environ.get("GLOBAL_DAILY_LIMIT", "100"))
-    usados = _uso_diario.get((hoy, celular), 0)
-    usados_global = _uso_diario.get((hoy, "*"), 0)
-    if usados >= limite:
+    if _uso_diario.get((hoy, serie), 0) >= limite:
         return jsonify({"ok": False, "error": f"Este TURIN-G llego al limite de {limite} proyectos por hoy. Manana puedes seguir."}), 429
-    if usados_global >= limite_global:
+    if _uso_diario.get((hoy, "*"), 0) >= limite_global:
         return jsonify({"ok": False, "error": "La IA esta muy ocupada hoy. Intenta manana."}), 429
+    return None
 
-    try:
-        proyecto = _extraer_json(_llamar_claude(idea))
-    except urllib.error.HTTPError as e:
-        return jsonify({"ok": False, "error": f"Error de la IA ({e.code})"}), 502
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)[:200]}), 502
-
-    codigo = proyecto.get("codigo_arduino", "")
-    if codigo and not codigo.lstrip().startswith("#include <Arduino.h>"):
-        proyecto["codigo_arduino"] = "#include <Arduino.h>\n" + codigo
-    proyecto.pop("svg_plano", None)
-
-    # Solo cobra las consultas que si regresaron un proyecto
-    _mover_creditos(serie, -1, "proyecto: " + str(proyecto.get("titulo", ""))[:80])
-    _uso_diario[(hoy, celular)] = usados + 1
-    _uso_diario[(hoy, "*")] = usados_global + 1
+def _contar_uso(serie):
+    hoy = _hoy()
+    _uso_diario[(hoy, serie)] = _uso_diario.get((hoy, serie), 0) + 1
+    _uso_diario[(hoy, "*")] = _uso_diario.get((hoy, "*"), 0) + 1
     for k in [k for k in _uso_diario if k[0] != hoy]:
         del _uso_diario[k]
 
-    return jsonify({"ok": True, "proyecto": proyecto, "creditos": _kit(serie)["creditos"]})
+def _consultar_ia(mensajes):
+    """Llama a la IA y regresa (proyecto, None) o (None, (respuesta, codigo))."""
+    try:
+        return _limpiar_proyecto(_extraer_json(_llamar_claude(mensajes))), None
+    except urllib.error.HTTPError as e:
+        return None, (jsonify({"ok": False, "error": f"Error de la IA ({e.code})"}), 502)
+    except Exception as e:
+        return None, (jsonify({"ok": False, "error": str(e)[:200]}), 502)
+
+def _guardar_version(proyecto_id, pedido, proyecto):
+    with _db() as con:
+        n = con.execute("SELECT COALESCE(MAX(numero),0)+1 FROM versiones WHERE proyecto_id=?",
+                        (proyecto_id,)).fetchone()[0]
+        con.execute("INSERT INTO versiones (proyecto_id, numero, pedido, datos, fecha) VALUES (?,?,?,?,?)",
+                    (proyecto_id, n, pedido, json.dumps(proyecto, ensure_ascii=False), _ahora()))
+        con.execute("UPDATE proyectos SET titulo=?, actualizado=? WHERE id=?",
+                    (str(proyecto.get("titulo", ""))[:120], _ahora(), proyecto_id))
+    return n
+
+def _proyecto_del_kit(proyecto_id, serie):
+    with _db() as con:
+        return con.execute("SELECT * FROM proyectos WHERE id=? AND serie=?",
+                           (proyecto_id, serie)).fetchone()
+
+def _respuesta_proyecto(proyecto_id, numero, proyecto, serie):
+    p = _proyecto_del_kit(proyecto_id, serie)
+    return jsonify({"ok": True, "proyecto": proyecto, "proyecto_id": proyecto_id,
+                    "version": numero, "mejora_gratis": bool(p and p["mejoras_gratis"] > 0),
+                    "creditos": _kit(serie)["creditos"]})
+
+@app.route("/generate", methods=["POST"])
+def generate():
+    data = request.get_json() or {}
+    idea = (data.get("idea") or "").strip()[:1500]
+    serie = normalizar_serie(data.get("serie", ""))
+    if len(idea) < 5:
+        return jsonify({"ok": False, "error": "Describe tu idea con un poco mas de detalle"}), 400
+    error = _revisar_permiso(serie)
+    if error:
+        return error
+
+    proyecto, error = _consultar_ia(idea)
+    if error:
+        return error
+
+    # Solo cobra las consultas que si regresaron un proyecto
+    _mover_creditos(serie, -1, "proyecto: " + str(proyecto.get("titulo", ""))[:80])
+    _contar_uso(serie)
+    with _db() as con:
+        cur = con.execute("INSERT INTO proyectos (serie, titulo, creado, actualizado) VALUES (?,?,?,?)",
+                          (serie, str(proyecto.get("titulo", ""))[:120], _ahora(), _ahora()))
+        proyecto_id = cur.lastrowid
+    numero = _guardar_version(proyecto_id, idea, proyecto)
+    return _respuesta_proyecto(proyecto_id, numero, proyecto, serie)
+
+@app.route("/improve", methods=["POST"])
+def improve():
+    """Mejora un proyecto guardado: la IA recibe la idea, el historial y el cambio pedido."""
+    data = request.get_json() or {}
+    serie = normalizar_serie(data.get("serie", ""))
+    cambio = (data.get("cambio") or "").strip()[:1000]
+    try:
+        proyecto_id = int(data.get("proyecto_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Proyecto invalido"}), 400
+    if len(cambio) < 3:
+        return jsonify({"ok": False, "error": "Cuentanos que fallo o que quieres cambiar"}), 400
+    p = _proyecto_del_kit(proyecto_id, serie) if serie else None
+    if p is None:
+        return jsonify({"ok": False, "error": "No se encontro ese proyecto en este TURIN-G"}), 404
+    gratis = p["mejoras_gratis"] > 0
+    error = _revisar_permiso(serie, gratis=gratis)
+    if error:
+        return error
+
+    # Conversación: idea original -> versiones anteriores (últimas 3) -> cambio pedido
+    with _db() as con:
+        vers = con.execute("SELECT * FROM versiones WHERE proyecto_id=? ORDER BY numero",
+                           (proyecto_id,)).fetchall()
+    base = int(data.get("version") or vers[-1]["numero"])
+    vers = [v for v in vers if v["numero"] <= base] or vers
+    mensajes = []
+    for v in vers[-3:]:
+        mensajes.append({"role": "user", "content": v["pedido"] if not mensajes else
+                         "El usuario cargo el proyecto y pidio este cambio: " + v["pedido"]})
+        mensajes.append({"role": "assistant", "content": v["datos"]})
+    if mensajes and mensajes[0]["role"] == "user" and vers[-3:][0]["numero"] > 1:
+        mensajes[0]["content"] = "Idea original: " + vers[0]["pedido"] + "\nCambio pedido: " + vers[-3:][0]["pedido"]
+    mensajes.append({"role": "user", "content":
+        "El usuario cargo el proyecto en su TURIN-G y dice: \"" + cambio + "\".\n"
+        "Corrige o mejora el proyecto segun eso. Conserva lo que ya funcionaba. "
+        "Responde SOLO con el JSON completo del proyecto (mismo formato)."})
+
+    proyecto, error = _consultar_ia(mensajes)
+    if error:
+        return error
+
+    if gratis:
+        with _db() as con:
+            con.execute("UPDATE proyectos SET mejoras_gratis = mejoras_gratis - 1 WHERE id=?", (proyecto_id,))
+        _mover_creditos(serie, 0, "mejora gratis: " + str(proyecto.get("titulo", ""))[:70])
+    else:
+        _mover_creditos(serie, -1, "mejora: " + str(proyecto.get("titulo", ""))[:80])
+    _contar_uso(serie)
+    numero = _guardar_version(proyecto_id, cambio, proyecto)
+    return _respuesta_proyecto(proyecto_id, numero, proyecto, serie)
+
+@app.route("/proyectos/<serie>", methods=["GET"])
+def proyectos_kit(serie):
+    """Lista de proyectos guardados de un TURIN-G (más recientes primero)."""
+    if not _app_autorizada():
+        return jsonify({"ok": False, "error": "App no autorizada"}), 401
+    s = normalizar_serie(serie)
+    if not s:
+        return jsonify({"ok": False, "error": "Numero de serie invalido"}), 400
+    with _db() as con:
+        filas = con.execute("""SELECT p.id, p.titulo, p.actualizado, p.mejoras_gratis,
+                   (SELECT COUNT(*) FROM versiones v WHERE v.proyecto_id=p.id) AS versiones,
+                   (SELECT voto FROM versiones v WHERE v.proyecto_id=p.id ORDER BY numero DESC LIMIT 1) AS voto
+                   FROM proyectos p WHERE p.serie=? ORDER BY p.actualizado DESC LIMIT 100""", (s,)).fetchall()
+    return jsonify({"ok": True, "proyectos": [dict(f) for f in filas]})
+
+@app.route("/proyecto/<int:proyecto_id>", methods=["GET"])
+def proyecto_detalle(proyecto_id):
+    """Todas las versiones de un proyecto (para verlas o volver a una anterior)."""
+    if not _app_autorizada():
+        return jsonify({"ok": False, "error": "App no autorizada"}), 401
+    serie = normalizar_serie(request.args.get("serie", ""))
+    p = _proyecto_del_kit(proyecto_id, serie) if serie else None
+    if p is None:
+        return jsonify({"ok": False, "error": "No se encontro ese proyecto en este TURIN-G"}), 404
+    with _db() as con:
+        vers = con.execute("SELECT * FROM versiones WHERE proyecto_id=? ORDER BY numero",
+                           (proyecto_id,)).fetchall()
+    return jsonify({"ok": True, "proyecto_id": proyecto_id, "titulo": p["titulo"],
+                    "mejora_gratis": p["mejoras_gratis"] > 0,
+                    "versiones": [{"numero": v["numero"], "pedido": v["pedido"], "fecha": v["fecha"],
+                                   "voto": v["voto"], "proyecto": json.loads(v["datos"])} for v in vers]})
+
+@app.route("/voto", methods=["POST"])
+def voto():
+    """¿Funcionó? 1 = sí, -1 = no. Sirve para elegir proyectos para la galería."""
+    if not _app_autorizada():
+        return jsonify({"ok": False, "error": "App no autorizada"}), 401
+    data = request.get_json() or {}
+    serie = normalizar_serie(data.get("serie", ""))
+    try:
+        proyecto_id, numero, v = int(data.get("proyecto_id")), int(data.get("version")), int(data.get("voto"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Datos invalidos"}), 400
+    if v not in (1, -1) or not serie or _proyecto_del_kit(proyecto_id, serie) is None:
+        return jsonify({"ok": False, "error": "Datos invalidos"}), 400
+    with _db() as con:
+        con.execute("UPDATE versiones SET voto=? WHERE proyecto_id=? AND numero=?", (v, proyecto_id, numero))
+    return jsonify({"ok": True})
 
 
 # ─── Página de administración ───────────────────────────────────────────────
@@ -379,7 +528,7 @@ def admin():
 
 @app.route("/", methods=["GET"])
 def index():
-    return jsonify({"status": "TURIN-G Compile Server", "version": "2.7"})
+    return jsonify({"status": "TURIN-G Compile Server", "version": "2.8"})
 
 @app.route("/cache/clear", methods=["POST"])
 def clear_cache():
