@@ -142,6 +142,9 @@ def _init_db():
         con.execute("""CREATE TABLE IF NOT EXISTS proyectos (
             id INTEGER PRIMARY KEY AUTOINCREMENT, serie TEXT, titulo TEXT,
             mejoras_gratis INTEGER NOT NULL DEFAULT 1, creado TEXT, actualizado TEXT)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS records (
+            serie TEXT, juego TEXT, puntos INTEGER, fecha TEXT,
+            PRIMARY KEY (serie, juego))""")
         con.execute("""CREATE TABLE IF NOT EXISTS versiones (
             id INTEGER PRIMARY KEY AUTOINCREMENT, proyecto_id INTEGER, numero INTEGER,
             pedido TEXT, datos TEXT, voto INTEGER, fecha TEXT)""")
@@ -462,6 +465,54 @@ def voto():
     return jsonify({"ok": True})
 
 
+# ─── Récords de los juegos de espera ────────────────────────────────────────
+_JUEGOS = {"flappy", "corredor", "bits"}
+
+def _nombre_kit(serie):
+    return "TURIN-G-" + serie[-4:]
+
+@app.route("/records/<juego>", methods=["GET"])
+def records(juego):
+    """Top 5 del juego entre todos los TURIN-G y el récord del kit que pregunta."""
+    if not _app_autorizada():
+        return jsonify({"ok": False, "error": "App no autorizada"}), 401
+    if juego not in _JUEGOS:
+        return jsonify({"ok": False, "error": "Juego desconocido"}), 400
+    serie = normalizar_serie(request.args.get("serie", ""))
+    with _db() as con:
+        top = con.execute("SELECT serie, puntos FROM records WHERE juego=? ORDER BY puntos DESC, fecha LIMIT 5",
+                          (juego,)).fetchall()
+        mio = con.execute("SELECT puntos FROM records WHERE juego=? AND serie=?",
+                          (juego, serie)).fetchone() if serie else None
+    return jsonify({"ok": True, "mio": mio["puntos"] if mio else 0,
+                    "top": [{"nombre": _nombre_kit(t["serie"]), "puntos": t["puntos"],
+                             "soy_yo": t["serie"] == serie} for t in top]})
+
+@app.route("/record", methods=["POST"])
+def guardar_record():
+    """Guarda el récord de un kit si supera el anterior."""
+    if not _app_autorizada():
+        return jsonify({"ok": False, "error": "App no autorizada"}), 401
+    data = request.get_json() or {}
+    serie = normalizar_serie(data.get("serie", ""))
+    juego = data.get("juego")
+    try:
+        puntos = int(data.get("puntos"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Datos invalidos"}), 400
+    if not serie or juego not in _JUEGOS or not (0 < puntos <= 5000) or _kit(serie) is None:
+        return jsonify({"ok": False, "error": "Datos invalidos"}), 400
+    with _db() as con:
+        actual = con.execute("SELECT puntos FROM records WHERE serie=? AND juego=?", (serie, juego)).fetchone()
+        if actual is None:
+            con.execute("INSERT INTO records (serie, juego, puntos, fecha) VALUES (?,?,?,?)",
+                        (serie, juego, puntos, _ahora()))
+        elif puntos > actual["puntos"]:
+            con.execute("UPDATE records SET puntos=?, fecha=? WHERE serie=? AND juego=?",
+                        (puntos, _ahora(), serie, juego))
+    return jsonify({"ok": True})
+
+
 # ─── Página de administración ───────────────────────────────────────────────
 _ADMIN_HTML = """<!doctype html><html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>TURIN-G admin</title>
@@ -528,7 +579,7 @@ def admin():
 
 @app.route("/", methods=["GET"])
 def index():
-    return jsonify({"status": "TURIN-G Compile Server", "version": "2.8"})
+    return jsonify({"status": "TURIN-G Compile Server", "version": "2.9"})
 
 @app.route("/cache/clear", methods=["POST"])
 def clear_cache():
