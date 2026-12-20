@@ -1,5 +1,5 @@
 // =====================================================================
-//  turing_ota.h  -  Receptor de programas por Bluetooth para TURIN-G (v2)
+//  turing_ota.h  -  Receptor de programas por Bluetooth para TURIN-G (v3)
 // ---------------------------------------------------------------------
 //  Que cambia frente a la v1:
 //   1. El receptor corre en su propia tarea (nucleo 0). Aunque el programa
@@ -11,7 +11,13 @@
 //      OJO: presionar BOOT *antes* de encender mete al ESP32 a su modo USB
 //      de fabrica; por eso es despues de encender.
 //   3. Nombre Bluetooth unico: "TURIN-G-XXXX" (ultimos 4 de la serie).
-//   4. Comandos reservados con '#': "#VER", "#ID", "#OTA <tamano> <md5>".
+//   4. Carga rapida (v3): lo que llega por Bluetooth va directo a un buffer
+//      propio de 16 KB (sin la cola de 512 bytes de BluetoothSerial), asi la
+//      app puede mandar varios bloques seguidos sin esperar cada "A".
+//      "#VER" responde "OTA-BT3" para que la app sepa que puede hacerlo.
+//      Si alguna vez se pierden datos, responde "ERR perdidos" y la app
+//      reintenta de bloque en bloque.
+//   5. Comandos reservados con '#': "#VER", "#ID", "#OTA <tamano> <md5>".
 //      "#ID" responde el numero de serie: "ID TG-XXXXXXXXXXXX" (direccion
 //      Bluetooth de fabrica del ESP32, unica por chip).
 //      Todo lo demas (p. ej. '1'..'6' del control) llega al programa del
@@ -30,6 +36,7 @@
 #include <BluetoothSerial.h>
 #include <Update.h>
 #include <esp_mac.h>
+#include <freertos/stream_buffer.h>
 
 #ifndef TG_CHUNK
 #define TG_CHUNK 512            // igual que en ota_bt_v2.py
@@ -39,6 +46,7 @@
 #define TG_BOOT_PIN  0
 #define TG_RESCUE_WINDOW_MS 2000
 #define TG_USER_QUEUE 256
+#define TG_RX_BUF 16384         // buffer propio de recepcion (8 bloques en vuelo = 4 KB)
 
 namespace tg {
   BluetoothSerial bt;
@@ -50,6 +58,18 @@ namespace tg {
   size_t   total = 0, received = 0, bufLen = 0;
   uint32_t lastData = 0;
   uint8_t  buf[TG_CHUNK];
+
+  // Recepcion: el callback de Bluetooth copia todo a este buffer
+  StreamBufferHandle_t rx = nullptr;
+  volatile size_t perdidos = 0;
+  uint32_t ignorarHasta = 0;   // tras cancelar una carga, descarta lo que siga llegando
+  String line;
+  bool inCmd = false;
+
+  void alRecibir(const uint8_t *datos, size_t n) {
+    size_t ok = xStreamBufferSend(rx, datos, n, 0);
+    if (ok < n) perdidos += n - ok;
+  }
 
   void reply(const String &s) { bt.print(s); bt.print('\n'); }
 
@@ -67,6 +87,7 @@ namespace tg {
     Update.abort();
     otaActive = false;
     bufLen = 0;
+    ignorarHasta = millis() + 1500;
     reply(String("ERR ") + why);
   }
 
@@ -77,7 +98,7 @@ namespace tg {
       return;
     }
     if (cmd == "VER") {
-      reply(String("VER TURIN-G OTA-BT2 ") + version + (rescue ? " RESCATE" : ""));
+      reply(String("VER TURIN-G OTA-BT3 ") + version + (rescue ? " RESCATE" : ""));
       return;
     }
     if (cmd.startsWith("OTA ")) {
@@ -89,6 +110,7 @@ namespace tg {
       if (!Update.begin(size, U_FLASH)) { reply(String("ERR begin ") + Update.errorString()); return; }
       if (md5.length() == 32) Update.setMD5(md5.c_str());
       total = size; received = 0; bufLen = 0; lastData = millis();
+      perdidos = 0;
       otaActive = true;
       reply("OK");
       return;
@@ -96,56 +118,63 @@ namespace tg {
     reply("ERR comando");
   }
 
-  void otaStep() {
-    size_t expected = min((size_t)TG_CHUNK, total - received);
-    while (bt.available() && bufLen < expected) {
-      buf[bufLen++] = (uint8_t)bt.read();
-      lastData = millis();
-    }
-    if (bufLen == expected) {
-      if (Update.write(buf, bufLen) != bufLen) { abortOta("escritura"); return; }
-      received += bufLen;
-      bufLen = 0;
-      if (received >= total) {
-        if (Update.end(true)) {
-          reply("DONE");
-          vTaskDelay(pdMS_TO_TICKS(800));
-          ESP.restart();
-        } else {
-          otaActive = false;
-          reply(String("ERR end ") + Update.errorString());
+  // Procesa bytes recibidos: comandos '#', datos del alumno o bloques de la carga
+  void procesar(const uint8_t *d, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+      if ((int32_t)(millis() - ignorarHasta) < 0) return;
+
+      if (otaActive) {
+        size_t esperado = min((size_t)TG_CHUNK, total - received);
+        size_t toma = min(esperado - bufLen, n - i);
+        memcpy(buf + bufLen, d + i, toma);
+        bufLen += toma;
+        i += toma;
+        lastData = millis();
+        if (bufLen == esperado) {
+          if (Update.write(buf, bufLen) != bufLen) { abortOta("escritura"); return; }
+          received += bufLen;
+          bufLen = 0;
+          if (received >= total) {
+            if (Update.end(true)) {
+              reply("DONE");
+              vTaskDelay(pdMS_TO_TICKS(800));
+              ESP.restart();
+            } else {
+              otaActive = false;
+              reply(String("ERR end ") + Update.errorString());
+            }
+            return;
+          }
+          reply("A");
         }
+        continue;
+      }
+
+      uint8_t c = d[i++];
+      if (inCmd) {
+        if (c == '\n') { handleCommand(line); line = ""; inCmd = false; }
+        else if (c != '\r' && line.length() < 120) line += (char)c;
+      } else if (c == '#') {
+        inCmd = true; line = "";
       } else {
-        reply("A");
+        xQueueSend(userQ, &c, 0);            // si el alumno no lee, se descarta
       }
     }
-    if (otaActive && millis() - lastData > TG_DATA_TIMEOUT_MS) abortOta("timeout");
   }
 
   void task(void *) {
-    String line;
-    bool inCmd = false;
+    static uint8_t tmp[TG_CHUNK];
     for (;;) {
+      size_t n = xStreamBufferReceive(rx, tmp, sizeof(tmp),
+                                      pdMS_TO_TICKS(otaActive ? 5 : 20));
+      if (n) procesar(tmp, n);
       if (otaActive) {
-        otaStep();
-        if (!bt.available()) vTaskDelay(1);
-        continue;
+        if (perdidos) { perdidos = 0; abortOta("perdidos"); }
+        else if (millis() - lastData > TG_DATA_TIMEOUT_MS) abortOta("timeout");
+      } else {
+        perdidos = 0;
       }
-      while (bt.available()) {
-        int c = bt.read();
-        if (c < 0) break;
-        if (inCmd) {
-          if (c == '\n') { handleCommand(line); line = ""; inCmd = false; }
-          else if (c != '\r' && line.length() < 120) line += (char)c;
-          if (otaActive) break;              // lo que sigue ya es binario
-        } else if (c == '#') {
-          inCmd = true; line = "";
-        } else {
-          uint8_t b = (uint8_t)c;
-          xQueueSend(userQ, &b, 0);          // si el alumno no lee, se descarta
-        }
-      }
-      vTaskDelay(pdMS_TO_TICKS(5));
     }
   }
 }
@@ -183,6 +212,8 @@ void turingBegin(const char *btName, const char *version) {
   Serial.begin(115200);
   Serial.println("TURIN-G numero de serie: " + tg::serie());
   tg::userQ = xQueueCreate(TG_USER_QUEUE, 1);
+  tg::rx = xStreamBufferCreate(TG_RX_BUF, 1);
+  tg::bt.onData(tg::alRecibir);   // todo lo recibido va al buffer propio
   // Nombre Bluetooth unico: "TURIN-G" + ultimos 4 de la serie, p. ej. "TURIN-G-660E"
   String nombre = String(btName);
   if (nombre == "TURIN-G") nombre += "-" + tg::serie().substring(11);
